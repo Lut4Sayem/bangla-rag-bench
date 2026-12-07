@@ -7,15 +7,26 @@ results can be reproduced.
 import json
 import math
 import re
+import unicodedata
 
 import numpy as np
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
+from src.data import normalize
 from src.utils import ROOT
 
 EMB_DIR = ROOT / "cache" / "emb"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+# model -> (query_prefix, passage_prefix)
+E5_PREFIXES = ("query: ", "passage: ")
+DENSE_MODELS = {
+    "intfloat/multilingual-e5-large": E5_PREFIXES,
+    "intfloat/multilingual-e5-small": E5_PREFIXES,
+    "BAAI/bge-m3": ("", ""),
+    "kazalbrur/bangla-embed-e5-small": E5_PREFIXES,
+}
+MAX_SEQ_LENGTH = 512
 
 # --- adapted from NCTBench (MIT): suffix stemmer and query expansion ---
 # Bengali digit normalization for query expansion
@@ -61,40 +72,75 @@ def nctb_tokens(text):
     return [_stem(t) for t in text.lower().split()]
 
 
+def norm_tokens(text):
+    """NFC, lowercase, Bangla digits to ASCII, punctuation (incl. danda) to space."""
+    text = normalize(text).translate(_BN_DIGITS)
+    # by Unicode category: regex \w would also strip Bangla vowel signs
+    return "".join(" " if unicodedata.category(c)[0] == "P" else c for c in text).split()
+
+
+# variant -> (passage tokenizer, query tokenizer)
+BM25_VARIANTS = {
+    "whitespace": (lambda t: t.lower().split(),) * 2,
+    "nctb": (nctb_tokens, lambda q: nctb_tokens(_expand_query(q))),
+    "norm": (norm_tokens,) * 2,
+    "norm+nctb": (lambda t: [_stem(w) for w in norm_tokens(t)],) * 2,
+}
+
+
 def top_k(scores, k):
     """[(index, score)] best first; ties keep corpus order."""
     return [(int(i), float(scores[i])) for i in np.argsort(-scores, kind="stable")[:k]]
 
 
 class BM25:
-    """The "nctb" mode."""
-
-    def __init__(self, texts):
-        self.bm25 = BM25Okapi([nctb_tokens(t) for t in texts])
+    def __init__(self, texts, variant="nctb"):
+        tokens, self.query_tokens = BM25_VARIANTS[variant]
+        self.bm25 = BM25Okapi([tokens(t) for t in texts])
 
     def search(self, query, k):
-        return top_k(self.bm25.get_scores(nctb_tokens(_expand_query(query))), k)
+        return top_k(self.bm25.get_scores(self.query_tokens(query)), k)
 
 
 class Dense:
-    def __init__(self, model_name, chunk_ids, texts, batch_size=16):
-        self.model = SentenceTransformer(model_name)
-        e5 = "e5" in model_name.lower()
-        self.query_prefix = "query: " if e5 else ""
-        slug = model_name.replace("/", "__")
-        emb_path, ids_path = EMB_DIR / f"{slug}.npy", EMB_DIR / f"{slug}.ids.json"
+    def __init__(self, model_name, chunk_ids, texts, batch_size=16, device=None):
+        self.model = SentenceTransformer(model_name, device=device)
+        self.model.max_seq_length = MAX_SEQ_LENGTH
+        # renamed in sentence-transformers 6; Kaggle may have an older version
+        self.dim = getattr(self.model, "get_embedding_dimension", self.model.get_sentence_embedding_dimension)()
+        print(f"{model_name}: dim {self.dim}, "
+              f"max_seq_length {self.model.max_seq_length}, device {self.model.device}")
+        self.query_prefix, passage_prefix = DENSE_MODELS[model_name]
+        self.batch_size = batch_size
+        self.slug = model_name.replace("/", "__")
+        emb_path, ids_path = EMB_DIR / f"{self.slug}.npy", EMB_DIR / f"{self.slug}.ids.json"
         if emb_path.exists():  # may come from Kaggle: must follow corpus.jsonl order exactly
             assert json.loads(ids_path.read_text()) == chunk_ids, f"{ids_path.name}: order differs from corpus.jsonl"
             self.emb = np.load(emb_path)
             assert self.emb.shape[0] == len(chunk_ids), f"{emb_path.name}: {self.emb.shape[0]} rows"
         else:
-            passage = "passage: " if e5 else ""
-            self.emb = self.model.encode([passage + t for t in texts], batch_size=batch_size,
-                                         normalize_embeddings=True, show_progress_bar=True)
+            self.emb = self._encode([passage_prefix + t for t in texts], progress=True)
             EMB_DIR.mkdir(parents=True, exist_ok=True)
             np.save(emb_path, self.emb)
             ids_path.write_text(json.dumps(chunk_ids))
         self._queries = {}
+
+    def _encode(self, inputs, progress=False):
+        return self.model.encode(inputs, batch_size=self.batch_size, normalize_embeddings=True,
+                                 show_progress_bar=progress)
+
+    def cache_queries(self, split, queries):
+        """Load or encode a split's query embeddings; re-encode if the questions changed."""
+        path = EMB_DIR / f"{self.slug}.q_{split}.npy"
+        key_path = path.with_suffix(".ids.json")
+        if path.exists() and key_path.exists() and json.loads(key_path.read_text(encoding="utf-8")) == queries:
+            emb = np.load(path)
+        else:
+            emb = self._encode([self.query_prefix + q for q in queries])
+            EMB_DIR.mkdir(parents=True, exist_ok=True)
+            np.save(path, emb)
+            key_path.write_text(json.dumps(queries), encoding="utf-8")
+        self._queries.update(zip(queries, emb))
 
     def search(self, query, k):
         if query not in self._queries:
@@ -166,6 +212,13 @@ class Reranker:
 if __name__ == "__main__":
     assert nctb_tokens("Running teaches") == ["runn", "teaches"]
     assert _expand_query("what is energy") == "what is energy energy"
+    assert norm_tokens("১৯৭১ সালে, বাংলাদেশ স্বাধীন হয়।  Yes॥") == ["1971", "সালে", "বাংলাদেশ", "স্বাধীন", "হয়", "yes"]
+    assert norm_tokens("কো") == norm_tokens("কো")  # NFC joins the split vowel sign
+    docs = ["বইগুলো টেবিলে আছে।", "নদী বয়ে যায়।", "আকাশ নীল।"]
+    for variant in BM25_VARIANTS:
+        assert BM25(docs, variant).search("আকাশ নীল", 1)[0][0] == 2, variant
+    assert BM25_VARIANTS["whitespace"][0]("হয়।") == ["হয়।"]
+    assert BM25_VARIANTS["norm+nctb"][0]("টেবিলগুলো।") == ["টেবিল"]
     sparse, dense = [(1, 9.0), (2, 5.0)], [(1, 0.9), (3, 0.8)]
     assert [n for *_, n in rrf(sparse, dense, buggy_ids=True)] == [1] * 4
     best = rrf(sparse, dense, buggy_ids=False)[0]

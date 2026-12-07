@@ -36,6 +36,21 @@ def first_hit(rank, good):
     return next((r for r, i in enumerate(rank, 1) if i in good), 0)
 
 
+def mark_gold(qs, texts, ids, relaxed=True):
+    """Set q["same"] (gold plus chunks with identical text) and, if relaxed,
+    q["contains"] (chunks containing the normalized evidence)."""
+    row = {cid: i for i, cid in enumerate(ids)}
+    by_text = defaultdict(set)
+    for i, t in enumerate(texts):
+        by_text[t].add(i)
+    norm = [normalize(t) for t in texts] if relaxed else None
+    for q in qs:
+        q["same"] = by_text[texts[row[q["chunk_id"]]]]
+        if relaxed:
+            ev = normalize(q["evidence"] or "")
+            q["contains"] = {i for i, t in enumerate(norm) if ev in t} if ev else set()
+
+
 def agg(scores):
     first = np.array([s["first"] for s in scores])
     relaxed = np.array([s["relaxed"] for s in scores])
@@ -57,15 +72,7 @@ def main(model=E5, limit=None, out=RESULTS):
     texts = [c["text"] for c in corpus]
     ids = [c["chunk_id"] for c in corpus]
     langs = [c["language"] for c in corpus]
-    row = {cid: i for i, cid in enumerate(ids)}
-    by_text = defaultdict(set)
-    for i, t in enumerate(texts):
-        by_text[t].add(i)
-    norm = [normalize(t) for t in texts]
-    for q in qs:
-        q["same"] = by_text[texts[row[q["chunk_id"]]]]  # gold plus chunks with identical text
-        ev = normalize(q["evidence"] or "")
-        q["contains"] = {i for i, t in enumerate(norm) if ev in t} if ev else set()
+    mark_gold(qs, texts, ids)
 
     bm25 = BM25(texts)
     first_stage = {"bm25_nctb": lambda q, n=10: [i for i, _ in bm25.search(q, n)]}
