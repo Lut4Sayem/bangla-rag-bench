@@ -3,3 +3,5 @@ pandas
 numpy
 pyarrow
 tqdm
+rank_bm25
+sentence-transformers

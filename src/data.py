@@ -142,7 +142,7 @@ def write_handcheck(test_gold, path):
         return
     rows = pd.concat([test_gold[test_gold.language == lang].sample(25, random_state=SEED)
                       for lang in ("bn", "en")])
-    rows = rows.assign(chunk_text=rows.source_text.str[:600], verdict="", note="")
+    rows = rows.assign(chunk_text=rows.source_text, verdict="", note="")
     cols = ["qid", "language", "question", "answer", "evidence", "chunk_text", "verdict", "note"]
     # utf-8-sig so Excel shows Bangla correctly
     rows[cols].to_csv(path, index=False, encoding="utf-8-sig")
