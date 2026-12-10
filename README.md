@@ -3,7 +3,8 @@
 Where does Bangla lose in retrieval-augmented QA: in search or in answering?
 A re-analysis of the NCTBench Bangla/English textbook benchmark: reproduce it, fix a fusion bug, sweep retrievers,
 measure generation with oracle contexts, and fine-tune a small multilingual embedder.
-**Full write-up: [REPORT.md](REPORT.md).**
+**Full write-up: [REPORT.md](REPORT.md).** Public Kaggle notebook:
+[kaggle.com/code/lutfurrahmanlr/bangla-rag-bench](https://www.kaggle.com/code/lutfurrahmanlr/bangla-rag-bench).
 
 ## Headline numbers
 
@@ -34,7 +35,7 @@ src/stage3_eval.py       Stage 3: F1/EM, refusals, citations, LLM judge, gap spl
 src/stage4.py            Stage 4: training data (--prepare), fine-tuning runs A/B, evaluation
 src/error_analysis.py    Stage 5: error analysis + derived numbers for the report
 results/                 every report (*.md) and the raw rankings / generations (*.jsonl) behind them
-notebooks/kaggle_public.ipynb   public Kaggle notebook: Stage 2 tuned hybrid + Stage 4 fine-tune and eval
+notebooks/kaggle_public.ipynb   public Kaggle notebook (also on Kaggle, link above): Stage 2 + Stage 4
 REPORT.md                the write-up
 ```
 
