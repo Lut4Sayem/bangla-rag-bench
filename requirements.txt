@@ -5,4 +5,5 @@ pyarrow
 tqdm
 rank_bm25
 sentence-transformers
+accelerate
 matplotlib
