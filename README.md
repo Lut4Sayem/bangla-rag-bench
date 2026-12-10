@@ -97,7 +97,8 @@ Wall-clock times for whole stages were not logged; the numbers above are the one
 
 ## Licenses
 
-- **This repository's code:** no license file has been chosen yet.
+- **This repository's code:** MIT, see [LICENSE](LICENSE). Data, models and the adapted NCTBench code keep their
+  own licenses below.
 - **NCTBench dataset** (`ShihabReza/nctb-qa`): "CC BY 4.0" (dataset card `license: cc-by-4.0`; `CITATION.cff`
   `license: CC-BY-4.0`). The corpus and splits here are derived from it; attribution below.
 - **NCTBench code** (github.com/ShihabRezaAdit/nctb-bench-rag-benchmark): "MIT License, Copyright (c) 2026
