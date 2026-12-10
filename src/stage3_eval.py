@@ -28,6 +28,7 @@ from src.utils import DATA, ROOT, RESULTS, SEED
 
 INPUTS = DATA / "stage3_inputs.jsonl"
 GENS = RESULTS / "stage3_generations.jsonl"
+LONG_GENS = RESULTS / "stage3_generations_long.jsonl"  # rows that hit MAX_NEW, redone with MAX_LONG
 JUDGE_CACHE = RESULTS / "stage3_judge_cache.jsonl"
 JUDGE_SHEET = RESULTS / "stage3_judge_sheet.csv"
 REPORT = RESULTS / "stage3_generation.md"
@@ -35,6 +36,7 @@ B = 1000
 RETRIEVED = ("theirs", "ours")
 SETTINGS = (*RETRIEVED, "oracle")
 MAX_NEW = 128
+MAX_LONG = 384
 
 # ---------------------------------------------------------------- scoring
 _BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
@@ -290,21 +292,28 @@ should use the recomputed values (the per-answer files are not in the repo, so t
 """
 
 CONCLUSION = """\
-Reading the tables (Qwen3-8B is the model that answers in the question's language, so it carries the comparison):
+Reading the tables (Qwen3-8B is the model that answers in the question's language, so it carries the comparison;
+numbers are for the original 128-token outputs unless marked len384):
 
 - **Search is not where Bangla loses more.** With our retriever, Qwen loses 0.06 F1 (grounded) / 0.09 (plain) to
   search in Bangla and 0.08 / 0.11 in English; the bn−en difference in "lost in search" is −0.02 / −0.03 with CIs
   spanning 0. With NCTBench's retriever the loss is 2–3× larger in both languages (bn 0.20, en 0.16 grounded), and
   Bangla loses slightly more (+0.045), but that difference is also not distinguishable from 0. Swapping their
-  retriever for ours recovers most of the search loss: Qwen grounded bn F1 0.365 → 0.506 (oracle 0.567).
+  retriever for ours recovers most of the search loss: Qwen grounded bn F1 0.365 → 0.506 (oracle 0.567). At len384
+  this is unchanged (bn−en difference −0.02 in both prompts with our retriever).
 - **Where a gap exists, it is lost in answering.** Under the plain prompt Qwen is reliably worse in Bangla even
   with the gold chunk (oracle bn−en −0.13 [−0.21, −0.05]), and the retrieved settings show about the same gap
   (−0.10 to −0.17). Under the grounded prompt the gap disappears at every setting (oracle +0.04, ours +0.06, CIs
   spanning 0), partly because English grounded answers turn into full sentences (mean 17 vs 13 tokens), which
   costs F1 in English, not because Bangla answers improve much.
-- **Output length is part of the answering gap.** 17–36% of Qwen's Bangla outputs hit the 128-token cap and none
-  of its English outputs do: Bangla costs Qwen's tokenizer far more tokens per word, so the cap truncates Bangla
-  answers and lowers their precision.
+- **None of the answering gap was truncation.** The cap hit 17–36% of Qwen's answerable Bangla outputs per setting
+  and none of its English ones, so it looked like a handicap for Bangla. Lifting it to 384 tokens does not close the
+  gap: Qwen's oracle bn−en moves from −0.129 to −0.134 under the plain prompt (change −0.004 [−0.011, +0.002]) and
+  from +0.039 to +0.030 under the grounded prompt (−0.009 [−0.018, −0.002]). With our retriever it moves by −0.013
+  and −0.012, also against Bangla. The reason is that gold answers are short (about 8 words): the extra text adds
+  little recall (+0.01 to +0.02) and costs about as much precision or more, so the cap was slightly flattering Bangla
+  F1, not lowering it. The plain-prompt gap is therefore an answering gap, not an artefact of the output limit.
+  Token F1 penalises length, so this says nothing about whether the longer answers are better to read.
 - **BanglaLLama-3.1-8B is not usable as a bilingual comparison.** It answers 68–99% of English questions in Bangla,
   so its English F1 (≈0.03) measures language following, not answering. On Bangla it is below Qwen at every setting
   (oracle grounded 0.417 vs 0.567), and it never cites chunks in Bangla.
@@ -325,6 +334,7 @@ def main():
     if args.model_c:
         run_model_c(inputs)
     by_id = {r["id"]: r for r in inputs}
+    long = {(r["id"], r["model"]): r for r in read(LONG_GENS)}
     rows = []
     for g in read(GENS):
         r = {**by_id[g["id"]], **g}
@@ -332,7 +342,15 @@ def main():
         r["refusal"] = is_refusal(r["output"])
         r["wrong_lang"] = wrong_language(r["output"], r["language"])
         r["capped"] = (r.get("output_tokens") or 0) >= MAX_NEW
+        r["f1_long"], r["em_long"], r["capped_long"] = r["f1"], r["em"], False
+        if r["capped"]:  # len384: the same prompt redone with a higher cap
+            new = long.pop((r["id"], r["model"]), None)
+            assert new and new["key"] == r["key"], f"no {MAX_LONG}-token rerun for {r['model']} {r['id']}"
+            r["f1_long"], r["em_long"] = f1(new["output"], r["answer"]), em(new["output"], r["answer"])
+            r["capped_long"] = new["output_tokens"] >= MAX_LONG
+            r["drifted"] = not new["output"].startswith(r["output"].rstrip("\ufffd").rstrip())
         rows.append(r)
+    assert not long, f"{len(long)} reruns do not belong to a capped row"
     assert len({(r["id"], r["model"]) for r in rows}) == len(rows), "duplicate generations"
     theirs = their_metrics()
     for r in rows:
@@ -348,6 +366,7 @@ def main():
     def col(rs, k):
         return np.array([r[k] for r in rs], dtype=float)
 
+    capped = [r for r in rows if r["capped"]]
     md = ["# Stage 3: generation and the Bangla gap\n",
           f"Models: {', '.join(f'`{m}`' for m in models)}. Greedy decoding (temperature 0, seed {SEED}), at most "
           f"{MAX_NEW} new tokens. Contexts: `theirs` = NCTBench's best RAG retriever (rerank_hybrid, top 5, Stage 1 "
@@ -357,8 +376,20 @@ def main():
           "punctuation (incl. । ॥) removed, whitespace tokens. `their F1` = NCTBench's `token_f1` on the same "
           "outputs (no citation stripping). 95% CIs: bootstrap over questions "
           f"({B} resamples, seed {SEED}).\n",
-          f"Outputs that hit the {MAX_NEW}-token cap: {sum(r['capped'] for r in rows)} of {len(rows)} "
-          "(the cap cuts long answers, which lowers precision and so F1).\n"]
+          f"Outputs that hit the {MAX_NEW}-token cap: {len(capped)} of {len(rows)}. `len384` replaces exactly these "
+          f"with a rerun of the same prompt at up to {MAX_LONG} new tokens ({LONG_GENS.name}); all other rows are "
+          f"identical in both versions. {sum(r['drifted'] for r in capped)} reruns do not start with their "
+          f"{MAX_NEW}-token text (small numeric differences between runs), so for those the change is not purely the "
+          "cap. Only the F1/EM and gap tables have a len384 version; everything marked (128), the refusal and "
+          f"citation table and the judge use the {MAX_NEW}-token outputs.\n"]
+    t = []
+    for m in models:
+        for lang in langs:
+            rs = sel(model=m, language=lang)
+            n, still = sum(r["capped"] for r in rs), sum(r["capped_long"] for r in rs)
+            t.append([m, lang, len(rs), n, still])
+    md.append(md_table(["model", "lang", "outputs (incl. unanswerable)", f"hit {MAX_NEW}, rerun",
+                        f"still at {MAX_LONG}"], t) + "\n")
 
     # main table
     md.append("## Answer quality (answerable questions)\n")
@@ -369,11 +400,13 @@ def main():
                 for lang in langs:
                     rs = sel(model=m, setting=s, prompt=p, language=lang)
                     if rs:
-                        t.append([m, s, p, lang, len(rs), mci(col(rs, "f1")), f"{col(rs, 'em').mean():.3f}",
+                        t.append([m, s, p, lang, len(rs), mci(col(rs, "f1")), mci(col(rs, "f1_long")),
+                                  f"{col(rs, 'em').mean():.3f}", f"{col(rs, 'em_long').mean():.3f}",
                                   f"{np.nanmean(col(rs, 'their_f1')):.3f}", pct(col(rs, "wrong_lang")),
-                                  pct(col(rs, "capped"))])
-    md.append(md_table(["model", "context", "prompt", "lang", "n", "F1 [95% CI]", "EM", "their F1", "wrong language",
-                        "at cap"], t))
+                                  pct(col(rs, "capped")), pct(col(rs, "capped_long"))])
+    md.append(md_table(["model", "context", "prompt", "lang", "n", "F1 (128) [95% CI]", "F1 (len384) [95% CI]",
+                        "EM (128)", "EM (len384)", "their F1 (128)", "wrong language (128)", "at 128 cap",
+                        "at 384 cap"], t))
 
     # refusals, citations
     md.append("\n## Refusals and citations\n")
@@ -402,24 +435,34 @@ def main():
     md.append("\n## Where the gap is lost: answering vs search\n")
     md.append("Answering ceiling = oracle F1. Lost in search = oracle F1 − retrieval F1 on the same questions "
               "(paired). bn−en = Bangla mean − English mean with an unpaired bootstrap CI; for \"lost in search\" "
-              "this is how much more Bangla loses to retrieval than English.\n")
+              "this is how much more Bangla loses to retrieval than English. The last column is the paired effect of "
+              "lifting the cap: bn−en (len384) minus bn−en (128).\n")
     t, gaps = [], {}
     for m in models:
         for p in ("plain", "grounded"):
-            f = {(s, r["qid"]): r["f1"] for s in SETTINGS for r in sel(model=m, setting=s, prompt=p)}
             lang_of = {r["qid"]: r["language"] for r in sel(model=m, setting="oracle", prompt=p)}
             if not lang_of:
                 continue
             q = {lang: [k for k, v in lang_of.items() if v == lang] for lang in langs}
-            vals = {"oracle (ceiling)": {lang: [f["oracle", k] for k in q[lang]] for lang in langs}}
-            for s in RETRIEVED:
-                vals[f"{s} F1"] = {lang: [f[s, k] for k in q[lang] if (s, k) in f] for lang in langs}
-                vals[f"lost in search ({s})"] = {lang: [f["oracle", k] - f[s, k] for k in q[lang] if (s, k) in f]
-                                                 for lang in langs}
-            for name, v in vals.items():
-                gaps[m, p, name] = np.mean(v["bn"]) - np.mean(v["en"])
-                t.append([m, p, name, mci(v["bn"]), mci(v["en"]), gap_ci(v["bn"], v["en"])])
-    md.append(md_table(["model", "prompt", "quantity", "bn", "en", "bn−en"], t))
+
+            def split(metric):
+                f = {(s, r["qid"]): r[metric] for s in SETTINGS for r in sel(model=m, setting=s, prompt=p)}
+                vals = {"oracle (ceiling)": {lang: [f["oracle", k] for k in q[lang]] for lang in langs}}
+                for s in RETRIEVED:
+                    vals[f"{s} F1"] = {lang: [f[s, k] for k in q[lang] if (s, k) in f] for lang in langs}
+                    vals[f"lost in search ({s})"] = {lang: [f["oracle", k] - f[s, k] for k in q[lang] if (s, k) in f]
+                                                     for lang in langs}
+                return vals
+
+            long_vals = split("f1_long")
+            for name, v in split("f1").items():
+                w = long_vals[name]
+                gaps[m, p, name] = [np.mean(x["bn"]) - np.mean(x["en"]) for x in (v, w)]
+                change = {lang: np.subtract(w[lang], v[lang]) for lang in langs}  # paired per question
+                t.append([m, p, name, mci(v["bn"]), mci(w["bn"]), mci(v["en"]), mci(w["en"]),
+                          gap_ci(v["bn"], v["en"]), gap_ci(w["bn"], w["en"]), gap_ci(change["bn"], change["en"])])
+    md.append(md_table(["model", "prompt", "quantity", "bn (128)", "bn (len384)", "en (128)", "en (len384)",
+                        "bn−en (128)", "bn−en (len384)", "change in bn−en"], t))
 
     # judge
     md.append(f"\n## Faithfulness (LLM judge: `{JUDGE_MODEL}` on Groq)\n")
@@ -427,7 +470,8 @@ def main():
     judged = [r for r in sample if r["verdict"]]
     md.append(f"{len(judged)} of {len(sample)} sampled grounded answers judged (seed {SEED}, stratified by language, "
               "model and context). Question asked: is every claim in the answer supported by the context? The full "
-              f"sheet with an empty `my_verdict` column is `{JUDGE_SHEET.name}`.\n")
+              f"sheet with an empty `my_verdict` column is `{JUDGE_SHEET.name}`. The judge saw the {MAX_NEW}-token "
+              "answers; it was not rerun on len384.\n")
     t = []
     for m in models:
         for lang in langs:
@@ -448,11 +492,12 @@ def main():
         p = "grounded"
         if (m, p, "oracle (ceiling)") not in gaps:
             continue
-        ceil, tot = gaps[m, p, "oracle (ceiling)"], gaps[m, p, "ours F1"]
-        srch = gaps[m, p, "lost in search (ours)"]
-        lines.append(f"`{m}` (grounded): with the gold chunk the bn−en F1 gap is {ceil:+.3f}; with our retrieval it "
-                     f"is {tot:+.3f}, of which search accounts for {-srch:+.3f} (Bangla loses {srch:+.3f} more F1 "
-                     f"to retrieval than English) and answering for {ceil:+.3f}.")
+        for i, cap in enumerate((f"{MAX_NEW}-token", "len384")):
+            ceil, tot = gaps[m, p, "oracle (ceiling)"][i], gaps[m, p, "ours F1"][i]
+            srch = gaps[m, p, "lost in search (ours)"][i]
+            lines.append(f"`{m}` (grounded, {cap} outputs): with the gold chunk the bn−en F1 gap is {ceil:+.3f}; with "
+                         f"our retrieval it is {tot:+.3f}, of which search accounts for {-srch:+.3f} (Bangla loses "
+                         f"{srch:+.3f} more F1 to retrieval than English) and answering for {ceil:+.3f}.")
     md.append(" ".join(lines) + "\n\n" + CONCLUSION)
     REPORT.write_text("\n".join(md), encoding="utf-8", newline="\n")
     print(f"-> {REPORT}")

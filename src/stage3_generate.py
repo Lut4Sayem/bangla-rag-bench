@@ -2,6 +2,7 @@
 
 python -m src.stage3_generate           # on Kaggle
 python -m src.stage3_generate --check   # no GPU, no model: prompt building and resume on 5 rows
+python -m src.stage3_generate --rerun-capped   # redo outputs that hit 128 tokens, up to 384 -> stage3_generations_long.jsonl
 
 Every output line is also the cache: it is keyed by (model, prompt version, full prompt text),
 so a re-run skips everything already generated.
@@ -13,8 +14,13 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from time import perf_counter
+
+# set before vLLM is imported
+os.environ["VLLM_ATTENTION_BACKEND"] = "TRITON_ATTN"
+os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
 
 from src.utils import DATA, RESULTS, SEED
 
@@ -22,7 +28,9 @@ INPUTS = DATA / "stage3_inputs.jsonl"
 OUTPUT = RESULTS / "stage3_generations.jsonl"
 MODELS = {"qwen3-8b": "Qwen/Qwen3-8B",
           "banglallama-3.1-8b": "BanglaLLM/BanglaLLama-3.1-8b-bangla-alpaca-orca-instruct-v0.0.1"}
+LONG_OUTPUT = RESULTS / "stage3_generations_long.jsonl"
 MAX_NEW = 128
+MAX_LONG = 384  # --rerun-capped
 CHUNK = 100  # rows per generate call; results are written after each
 # the system line BanglaLLama was trained with (BanglaLLM/bangla-alpaca-orca)
 ALPACA_SYSTEM = ("এখানে একটি নির্দেশনা দেওয়া হলো, যা একটি কাজ সম্পন্ন করার উপায় বর্ণনা করে, এবং এর সাথে একটি ইনপুট "
@@ -98,24 +106,32 @@ def run(name, rows, prompts, generate, path):
     return calls
 
 
-def load(name, limit=None):
+def capped_ids(name):
+    """Ids of this model's rows whose output hit the 128-token cap."""
+    return {r["id"] for r in read_done(OUTPUT) if r["model"] == name and r["output_tokens"] >= MAX_NEW}
+
+
+def load(name, limit=None, ids=None):
     from transformers import AutoTokenizer
     with open(INPUTS, encoding="utf-8") as f:
-        rows = [json.loads(line) for line in f][:limit]
+        rows = [json.loads(line) for line in f if ids is None or json.loads(line)["id"] in ids][:limit]
     tokenizer = AutoTokenizer.from_pretrained(MODELS[name])
     return rows, [token_ids(name, tokenizer, r["text"]) for r in rows]
 
 
-def run_model(name):
+def run_model(name, rerun=False):
     from vllm import LLM, SamplingParams
-    rows, prompts = load(name)
+    max_new = MAX_LONG if rerun else MAX_NEW
+    rows, prompts = load(name, ids=capped_ids(name) if rerun else None)
+    if rerun:
+        print(f"{name}: rerunning {len(rows)} capped rows", dict(Counter(r["language"] for r in rows)), flush=True)
     longest = max(len(ids) for _, ids in prompts)
-    max_len = (longest + MAX_NEW + 255) // 256 * 256
+    max_len = (longest + max_new + 255) // 256 * 256
     print(f"{name}: longest prompt {longest} tokens, max_model_len {max_len}", flush=True)
     llm = LLM(model=MODELS[name], dtype="float16", tensor_parallel_size=2, max_model_len=max_len,
-              gpu_memory_utilization=0.9, seed=SEED, generation_config="vllm")
+              gpu_memory_utilization=0.85, max_num_seqs=64, seed=SEED, generation_config="vllm")
     llama = name != "qwen3-8b"
-    params = SamplingParams(temperature=0, max_tokens=MAX_NEW, seed=SEED,
+    params = SamplingParams(temperature=0, max_tokens=max_new, seed=SEED,
                             stop=["###"] if llama else None,
                             stop_token_ids=[128009] if llama else None)  # <|eot_id|>
 
@@ -123,7 +139,7 @@ def run_model(name):
         out = llm.generate([{"prompt_token_ids": ids} for ids in batch], params)
         return [(o.outputs[0].text.strip(), len(o.outputs[0].token_ids)) for o in out]
 
-    print(f"{name}: {run(name, rows, prompts, generate, OUTPUT)} new calls", flush=True)
+    print(f"{name}: {run(name, rows, prompts, generate, LONG_OUTPUT if rerun else OUTPUT)} new calls", flush=True)
 
 
 def check():
@@ -150,6 +166,12 @@ def check():
             print(f"--- {name}: {len(prompts[0][1])} tokens\n{prompts[0][0][:300]!r}\n...{prompts[0][0][-120:]!r}")
             _, every = load(name)
             print(f"{name}: longest of all {len(every)} prompts: {max(len(i) for _, i in every)} tokens")
+    if OUTPUT.exists():  # selection only
+        langs = {json.loads(line)["id"]: json.loads(line)["language"] for line in open(INPUTS, encoding="utf-8")}
+        for name in MODELS:
+            ids = capped_ids(name)
+            assert ids <= langs.keys()
+            print(f"rerun {name}: {len(ids)} rows", dict(Counter(langs[i] for i in ids)))
     print("check passed")
 
 
@@ -157,6 +179,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--check", action="store_true", help="no model: prompt building and resume on 5 rows")
     ap.add_argument("--model", choices=MODELS, help="run one model in this process")
+    ap.add_argument("--rerun-capped", action="store_true", help="redo rows that hit the 128 cap, up to 384 tokens")
     args = ap.parse_args()
     if args.check:
         return check()
@@ -170,13 +193,13 @@ def main():
     if len(gpus) < 2:
         sys.exit("Needs 2 GPUs (Kaggle: T4 x2). Not running on CPU or a single GPU.")
     if args.model:
-        return run_model(args.model)
+        return run_model(args.model, args.rerun_capped)
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     # one process per model, so GPU memory is fully released between them
-    failed = [n for n in MODELS if subprocess.run([sys.executable, "-m", __spec__.name, "--model", n]).returncode]
+    failed = [n for n in MODELS if subprocess.run([sys.executable, "-m", __spec__.name, "--model", n] + (["--rerun-capped"] if args.rerun_capped else [])).returncode]
     if failed:
         sys.exit(f"failed: {failed} (finished rows are saved; re-run to resume)")
-    print(f"all done -> {OUTPUT}")
+    print(f"all done -> {LONG_OUTPUT if args.rerun_capped else OUTPUT}")
 
 
 if __name__ == "__main__":
