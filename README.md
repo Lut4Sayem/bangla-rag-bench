@@ -80,7 +80,17 @@ else:
 !python -m src.stage4          # or src.repro_nctbench / src.stage2 / src.stage3_generate [--rerun-capped]
 ```
 
-Stage 3 generation also needs vLLM in the Kaggle image (`pip install -q vllm`). The judge in `src.stage3_eval`
+Stage 3 generation also needs vLLM, pinned to the version it ran with, on GPU T4 x2:
+
+```python
+!pip install -q "vllm==0.12.0"
+!python -m src.stage3_generate                 # Stage 3b: add --rerun-capped
+# T4 settings, already set inside src/stage3_generate.py (no action needed):
+#   env VLLM_ATTENTION_BACKEND=TRITON_ATTN, VLLM_USE_FLASHINFER_SAMPLER=0 (set before vLLM is imported)
+#   LLM(..., gpu_memory_utilization=0.85, max_num_seqs=64)
+```
+
+The judge in `src.stage3_eval`
 calls Groq and reads `GROQ_API_KEY` from the environment; its answers are cached in
 `results/stage3_judge_cache.jsonl`, so `--no-judge` rebuilds the report without any API call.
 
