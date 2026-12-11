@@ -42,18 +42,18 @@ intervals come from a bootstrap over questions (1000 resamples, seed 42); compar
 paired bootstraps on the same questions, and Bangla–English gaps use an unpaired bootstrap. The dev split is
 used for every choice (components, fusion weight, checkpoint); the test split only for reporting.
 
-**Stage 1 — reproduce.** I re-ran NCTBench's retrieval configurations (BM25 with their tokenizer,
+**Stage 1 reproduce.** I re-ran NCTBench's retrieval configurations (BM25 with their tokenizer,
 multilingual-E5-large dense retrieval, their weighted reciprocal-rank-fusion hybrid, and their
 cross-encoder reranking) and scored them with both their recall code and mine (identical numbers). Reading
 their code exposed three issues, each tested in isolation: the hybrid's ID handling, an English-only reranker,
 and a 512-character cut before reranking (`results/repro_nctbench.md`).
 
-**Stage 2 — retrieval sweep.** Four BM25 tokenizers (whitespace, theirs, Unicode-normalised, normalised +
+**Stage 2 retrieval sweep.** Four BM25 tokenizers (whitespace, theirs, Unicode-normalised, normalised +
 their stemmer), four dense models (multilingual-E5 small/large, BGE-M3, a Bangla E5-small), a hybrid with the
 best of each picked on dev and the fusion weight tuned on dev MRR@10, and two rerankers (an English MS-MARCO
 MiniLM and bge-reranker-v2-m3), each with and without truncation (`results/stage2_retrieval.md`).
 
-**Stage 3 — generation and judge.** Two 8B generators (Qwen3-8B and BanglaLLama-3.1-8B) answer every test
+**Stage 3 generation and judge.** Two 8B generators (Qwen3-8B and BanglaLLama-3.1-8B) answer every test
 question with three contexts — NCTBench's best retriever (top 5), ours (top 5) and the gold chunk alone
 ("oracle") — and two prompts: *plain*, and *grounded* (cite chunks, say "I don't know" if the answer is
 absent). Greedy decoding, 128 new tokens. Scored with token F1/EM; an LLM judge (gpt-oss-120b) rates
@@ -61,11 +61,11 @@ faithfulness on a stratified sample of 100 grounded answers. The oracle setting 
 oracle F1 is the answering ceiling, and oracle F1 minus retrieved F1 is what was lost in search
 (`results/stage3_generation.md`).
 
-**Stage 3b — truncation check.** 815 of 2800 outputs hit the 128-token cap, and the cap hit Bangla much more
+**Stage 3b truncation check.** 815 of 2800 outputs hit the 128-token cap, and the cap hit Bangla much more
 often than English. Every capped output was regenerated with up to 384 tokens to test whether truncation
 explains the answering gap.
 
-**Stage 4 — fine-tuning.** multilingual-E5-small fine-tuned for one epoch on 10025 training questions paired
+**Stage 4 fine-tuning.** multilingual-E5-small fine-tuned for one epoch on 10025 training questions paired
 with their gold chunk, after removing every training chunk that equals or contains the evidence of a dev/test
 question. Run A uses in-batch negatives only (MultipleNegativesRankingLoss); run B adds one BM25-mined hard
 negative per question that is neither the gold text nor contains the question's evidence (a false-negative
